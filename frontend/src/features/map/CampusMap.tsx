@@ -2,11 +2,14 @@ import { useEffect, useRef } from 'react'
 import { useKakao, CAMPUS_CENTER } from './useKakao'
 import { buildings as ALL_BUILDINGS, type Building } from '../../lib/data'
 import type { TmiMarker, LatLng } from '../../data/mock'
+import CampusGuide from './CampusGuide'
+import type { Point } from './campusGeometry'
 
 export interface RouteLine {
   color: string
   selected: boolean
   points: LatLng[]
+  campusPaths?: Point[][]
 }
 
 interface RouteProp {
@@ -15,7 +18,7 @@ interface RouteProp {
   lines: RouteLine[]
 }
 
-interface Props {
+export interface CampusMapProps {
   className?: string
   showBuildings?: boolean
   selectedId?: string | null
@@ -26,16 +29,8 @@ interface Props {
   myLocation?: LatLng | null
 }
 
-export default function CampusMap({
-  className,
-  showBuildings = false,
-  selectedId,
-  onSelectBuilding,
-  tmi,
-  onSelectTmi,
-  route,
-  myLocation,
-}: Props) {
+export default function CampusMap(props: CampusMapProps) {
+  const { className, showBuildings, selectedId, onSelectBuilding, tmi, onSelectTmi, route, myLocation } = props
   const { ready, error } = useKakao()
   const boxRef = useRef<HTMLDivElement>(null)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -114,7 +109,7 @@ export default function CampusMap({
       add(ov)
     })
 
-    // 경로 (미리 계산된 폴리라인 — 실제 API 또는 목업)
+    // 서버에서 받은 실외 구간별 경로
     if (route) {
       const bounds = new kakao.maps.LatLngBounds()
       bounds.extend(new kakao.maps.LatLng(route.start.lat, route.start.lng))
@@ -143,7 +138,8 @@ export default function CampusMap({
       // 출발/도착 마커
       addEndpoint(kakao, map, route.start, '출발', '#2C7BE5', add)
       addEndpoint(kakao, map, route.dest, '도착', '#BE3A60', add)
-      map.setBounds(bounds, 60, 40, 200, 40)
+      // 안내창을 제외한 실제 지도 영역 안에 출발·도착 마커를 맞춘다.
+      map.setBounds(bounds, 44, 36, 26, 36)
     }
 
     // 현재 위치
@@ -163,15 +159,7 @@ export default function CampusMap({
     }
   }, [ready, showBuildings, selectedId, tmi, route, myLocation, onSelectBuilding, onSelectTmi])
 
-  if (error) {
-    return (
-      <div className={`flex items-center justify-center bg-gray-100 p-6 text-center text-sm text-ink-soft ${className}`}>
-        지도를 불러오지 못했습니다.
-        <br />
-        (카카오 JS 키 / 도메인 등록 확인)
-      </div>
-    )
-  }
+  if (error) return <CampusGuide {...props} />
 
   return <div ref={boxRef} className={className} />
 }

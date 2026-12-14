@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import CampusMap, { type RouteLine } from '../features/map/CampusMap'
 import IndoorMap from '../features/indoor/IndoorMap'
 import { BackIcon, CloseIcon, SearchIcon, PinIcon, LocateIcon } from '../components/Icons'
 import { buildings, rooms, loadIndoorMap, type Building, type IndoorMapData } from '../lib/data'
 import { useApp } from '../store/useApp'
-import { ROUTE_OPTIONS, mockRoute, type LatLng } from '../data/mock'
-import { CAMPUS_CENTER } from '../features/map/useKakao'
+import type { LatLng } from '../data/mock'
+import { outdoorPaths, type Point } from '../features/map/campusGeometry'
 import { fetchRoutes, ApiError, type RouteResult } from '../lib/api'
 
 const ENGINEERING_REPRESENTATIVE_ROOMS: Record<string, string> = {
@@ -41,19 +41,11 @@ function findBuilding(name: string): Building | undefined {
   )
 }
 
-function resolve(name: string): LatLng {
-  const b = findBuilding(name)
-  return b ? { lat: b.lat, lng: b.lng } : CAMPUS_CENTER
-}
-
-/**
- * 통합 길찾기 API는 건물명이 아니라 호실 식별자("ICT401")를 요구한다.
- * 건물을 대표 호실 코드로 변환한다. (백엔드 외부 그래프가 2층 이상에 연결돼 있어 2층 우선)
- * 로컬 호실 데이터가 있는 건물(ICT·도서관)만 변환 가능 — 그 외는 null → 목업 폴백.
- */
+// 건물만 선택한 경우에 한해 출입구와 연결된 대표 호실을 요청한다.
 function representativeRoomCode(name: string): string | null {
   const b = findBuilding(name)
   if (!b) return null
+  if (/\d$/.test(name.trim()) && name.trim().toUpperCase() !== b.code) return null
   if (ENGINEERING_REPRESENTATIVE_ROOMS[b.id]) return ENGINEERING_REPRESENTATIVE_ROOMS[b.id]
   const inB = rooms.filter((r) => r.buildingId === b.id)
   if (inB.length === 0) return null
@@ -81,8 +73,7 @@ interface DisplayOption {
   note: string
   durationMin: number
   distanceM: number
-  line: LatLng[]
-  route?: RouteResult
+  route: RouteResult
 }
 
 interface TotalStage {
@@ -118,44 +109,15 @@ interface OutdoorStage {
   label: string
   instruction: string
   line: LatLng[]
+  campusPaths: Point[][]
 }
 
 type RouteStage = TotalStage | IndoorStage | VerticalStage | OutdoorStage
 
-/** 통합 경로 응답에서 외부(OUTDOOR) 구간의 위경도 폴리라인을 추출 */
-function outdoorLine(r: RouteResult): LatLng[] {
-  const pts: LatLng[] = []
-  for (const seg of r.segments) {
-    if (seg.type !== 'OUTDOOR' || !seg.pathPoints) continue
-    for (const p of seg.pathPoints) {
-      if (p.latitude != null && p.longitude != null) pts.push({ lat: p.latitude, lng: p.longitude })
-    }
-  }
-  return pts
-}
-
-/** 실내 전용 경로가 아닌데 외부 polyline이 없을 때만 쓰는 최소 fallback */
-function indoorConnectionLine(r: RouteResult, start: LatLng, dest: LatLng): LatLng[] {
-  const pts: LatLng[] = [start]
-  let lastKey = `${start.lat},${start.lng}`
-  for (const seg of r.segments) {
-    if (!seg.buildingId) continue
-    const b = buildings.find((x) => x.id === seg.buildingId)
-    if (!b) continue
-    const key = `${b.lat},${b.lng}`
-    if (key !== lastKey) {
-      pts.push({ lat: b.lat, lng: b.lng })
-      lastKey = key
-    }
-  }
-  const destKey = `${dest.lat},${dest.lng}`
-  if (lastKey !== destKey) pts.push(dest)
-  return pts.length >= 2 ? pts : [start, dest]
-}
-
-function displayLine(r: RouteResult, start: LatLng, dest: LatLng): LatLng[] {
-  const outdoor = outdoorLine(r)
-  return outdoor.length >= 2 ? outdoor : indoorConnectionLine(r, start, dest)
+function outdoorLine(segment: RouteResult['segments'][number]): LatLng[] {
+  return (segment.pathPoints ?? []).flatMap(({ latitude, longitude }) =>
+    latitude != null && longitude != null ? [{ lat: latitude, lng: longitude }] : [],
+  )
 }
 
 function hasBridgeSegment(r: RouteResult): boolean {
@@ -215,9 +177,7 @@ function routeStagesOf(route?: RouteResult): RouteStage[] {
       })
     }
     if (seg.type === 'OUTDOOR') {
-      const line = (seg.pathPoints ?? [])
-        .filter((p) => p.latitude != null && p.longitude != null)
-        .map((p) => ({ lat: p.latitude as number, lng: p.longitude as number }))
+      const line = outdoorLine(seg)
       if (line.length < 2) continue
       outdoorCount += 1
       stages.push({
@@ -226,6 +186,7 @@ function routeStagesOf(route?: RouteResult): RouteStage[] {
         label: outdoorCount === 1 ? '외부 이동' : `외부 이동 ${outdoorCount}`,
         instruction: '외부 지도 경로를 따라 다음 건물 출입구까지 이동하세요.',
         line,
+        campusPaths: outdoorPaths([seg]),
       })
     }
   }
@@ -236,7 +197,7 @@ function routeStagesOf(route?: RouteResult): RouteStage[] {
       key: 'total',
       kind: 'TOTAL',
       label: '전체 경로',
-      instruction: '전체 외부 경로를 지도에서 확인하세요. 실내 구간은 아래 단계에서 따로 확인할 수 있습니다.',
+      instruction: '실내 경로는 건물과 층을 선택해 확인하세요.',
     },
     ...stages,
   ]
@@ -252,6 +213,7 @@ function floorLabel(floorNumber: number): string {
 
 export default function RouteFind() {
   const nav = useNavigate()
+  const [params] = useSearchParams()
   const { routeStart, routeDest, setRoute } = useApp()
   const [selectedKey, setSelectedKey] = useState<string>('DEFAULT')
   const [editing, setEditing] = useState<'start' | 'dest' | null>(null)
@@ -263,8 +225,12 @@ export default function RouteFind() {
   const [indoorData, setIndoorData] = useState<IndoorMapData | null>(null)
   const [indoorLoading, setIndoorLoading] = useState(false)
 
-  const start = useMemo(() => resolve(routeStart), [routeStart])
-  const dest = useMemo(() => resolve(routeDest), [routeDest])
+  // 시연 링크로 들어오면 검색창을 채우고 평소와 같은 경로 API를 호출한다.
+  useEffect(() => {
+    const from = params.get('start')?.trim()
+    const to = params.get('destination')?.trim()
+    if (from && to && from.length <= 80 && to.length <= 80) setRoute(from, to)
+  }, [params, setRoute])
 
   // 출발지 = 도착지 (같은 장소) 여부
   const sameSpot =
@@ -277,12 +243,14 @@ export default function RouteFind() {
   // 통합 길찾기 API 호출 (출발/도착을 호실 코드로 변환할 수 있을 때만)
   useEffect(() => {
     if (sameSpot || !startCode || !destCode) {
+      setLoading(false)
       setApiRoutes(null)
       setErrMsg('')
       return
     }
     let alive = true
     setLoading(true)
+    setApiRoutes(null)
     setErrMsg('')
     fetchRoutes({ start: startCode, destination: destCode })
       .then((res) => {
@@ -301,7 +269,6 @@ export default function RouteFind() {
     }
   }, [startCode, destCode, sameSpot])
 
-
   const options = useMemo<DisplayOption[]>(() => {
     if (apiRoutes && apiRoutes.length > 0) {
       return apiRoutes.map((r) => {
@@ -310,7 +277,6 @@ export default function RouteFind() {
           color: '#BE3A60',
           note: r.reason ?? '',
         }
-        const line = displayLine(r, start, dest)
         return {
           key: r.routeType,
           label: meta.label,
@@ -318,22 +284,12 @@ export default function RouteFind() {
           note: hasBridgeSegment(r) ? `${meta.note} · 구름다리/실내 연결 포함` : meta.note,
           durationMin: Math.max(1, Math.round(r.totalEstimatedTime / 60)),
           distanceM: Math.round(r.totalDistance),
-          line,
           route: r,
         }
       })
     }
-    // 목업 폴백
-    return ROUTE_OPTIONS.map((o) => ({
-      key: o.type,
-      label: o.label,
-      color: o.color,
-      note: o.note,
-      durationMin: o.durationMin,
-      distanceM: o.distanceM,
-      line: mockRoute(start, dest, o.type),
-    }))
-  }, [apiRoutes, start, dest])
+    return []
+  }, [apiRoutes])
 
   // 선택된 옵션이 현재 목록에 없으면 첫 번째로
   useEffect(() => {
@@ -342,11 +298,19 @@ export default function RouteFind() {
     }
   }, [options, selectedKey])
 
-  const lines: RouteLine[] = options.map((o) => ({
-    color: o.color,
-    selected: o.key === selectedKey,
-    points: o.line,
-  }))
+  // 실내 이동을 사이에 둔 실외 구간을 각각 그려 건물을 관통하는 직선을 피한다.
+  const lines: RouteLine[] = options.flatMap((option) =>
+    option.route.segments.filter((segment) => segment.type === 'OUTDOOR').map((segment) => ({
+      color: option.color,
+      selected: option.key === selectedKey,
+      points: outdoorLine(segment),
+      campusPaths: outdoorPaths([segment]),
+    })),
+  )
+  const activePoints = lines.filter((line) => line.selected).flatMap((line) => line.points)
+  const route = activePoints.length >= 2
+    ? { start: activePoints[0], dest: activePoints[activePoints.length - 1], lines }
+    : null
 
   const selectedOption = options.find((o) => o.key === selectedKey) ?? options[0]
   const selectedRoute = selectedOption?.route
@@ -450,11 +414,11 @@ export default function RouteFind() {
       {/* 지도 + 경로 */}
       <div className="relative flex-1">
         {showStagedRoute ? (
-          <div className="absolute inset-0 bg-[#f7f9fc] pt-[112px]">
+          <div className="absolute inset-0 grid grid-cols-1 grid-rows-[auto_minmax(0,1fr)] bg-[#f7f9fc] pt-[112px]">
             {selectedStage?.kind === 'TOTAL' ? (
               <CampusMap
                 className="h-full w-full"
-                route={sameSpot ? null : { start, dest, lines }}
+                route={route}
               />
             ) : selectedStage?.kind === 'OUTDOOR' ? (
               <CampusMap
@@ -467,6 +431,7 @@ export default function RouteFind() {
                       color: selectedOption?.color ?? '#BE3A60',
                       selected: true,
                       points: selectedStage.line,
+                      campusPaths: selectedStage.campusPaths,
                     },
                   ],
                 }}
@@ -488,7 +453,7 @@ export default function RouteFind() {
               </div>
             )}
 
-            <div className="absolute inset-x-3 top-[118px] z-20 rounded-2xl bg-white/95 p-3 shadow-card backdrop-blur">
+            <div className="z-20 col-start-1 row-start-1 mx-3 mb-1.5 rounded-2xl bg-white px-3 py-2 shadow-card">
               <p className="mb-2 text-[12px] font-semibold text-ink-soft">
                 경로 단계 {selectedStageIndex + 1} / {routeStages.length}
               </p>
@@ -512,14 +477,14 @@ export default function RouteFind() {
           </div>
         ) : (
           <CampusMap
-            className="absolute inset-0"
-            route={sameSpot ? null : { start, dest, lines }}
+            className="absolute inset-x-0 bottom-0 top-[112px]"
+            route={route}
           />
         )}
       </div>
 
       {/* 경로 옵션 카드 */}
-      <div className="rounded-t-2xl bg-white px-4 pb-7 pt-4 shadow-sheet">
+      <div className="rounded-t-2xl bg-white px-4 pb-4 pt-3 shadow-sheet">
         <p className="px-1 pb-2 text-[15px] font-bold text-ink">
           {routeStart || '출발지'} → {routeDest || '도착지'}
         </p>
@@ -530,39 +495,38 @@ export default function RouteFind() {
           </div>
         ) : loading ? (
           <div className="my-1 px-4 py-8 text-center text-[14px] text-ink-faint">경로를 계산하는 중…</div>
+        ) : !options.length ? (
+          <p role="status" className="px-1 py-3 text-sm text-ink-soft">
+            {errMsg || (!startCode || !destCode
+              ? '출발지와 도착지에 건물이나 강의실을 선택해 주세요.'
+              : '선택한 두 장소를 잇는 경로를 찾지 못했습니다.')}
+          </p>
         ) : (
-          <>
-            <div className="flex flex-col gap-2">
-              {options.map((o, i) => {
-                const on = o.key === selectedKey
-                return (
-                  <button
-                    key={o.key}
-                    onClick={() => setSelectedKey(o.key)}
-                    style={{ animationDelay: `${i * 80}ms` }}
-                    className={`flex animate-fade-up items-center gap-3 rounded-xl border px-4 py-3 text-left transition-all duration-200 active:scale-[0.98] ${
-                      on ? 'border-primary bg-primary/5 shadow-card' : 'border-line'
-                    }`}
-                  >
-                    <span className="h-3 w-3 rounded-full" style={{ background: o.color }} />
-                    <div className="flex-1">
-                      <p className="text-[15px] font-bold text-ink">{o.label}</p>
-                      <p className="text-[12px] text-ink-faint">{o.note}</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="text-[15px] font-bold text-ink">{o.durationMin}분</p>
-                      <p className="text-[12px] text-ink-faint">{o.distanceM}m</p>
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-            {errMsg && (
-              <p className="mt-3 text-center text-[11px] text-primary">
-                {errMsg} · 목업 경로로 표시 중
-              </p>
-            )}
-          </>
+          <div className="flex flex-col gap-2">
+            {options.map((o, i) => {
+              const on = o.key === selectedKey
+              return (
+                <button
+                  key={o.key}
+                  onClick={() => setSelectedKey(o.key)}
+                  style={{ animationDelay: `${i * 80}ms` }}
+                  className={`flex animate-fade-up items-center gap-3 rounded-xl border px-4 py-2 text-left transition-all duration-200 active:scale-[0.98] ${
+                    on ? 'border-primary bg-primary/5 shadow-card' : 'border-line'
+                  }`}
+                >
+                  <span className="h-3 w-3 rounded-full" style={{ background: o.color }} />
+                  <div className="flex-1">
+                    <p className="text-[15px] font-bold text-ink">{o.label}</p>
+                    <p className="text-[12px] text-ink-faint">{o.note}</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[15px] font-bold text-ink">{o.durationMin}분</p>
+                    <p className="text-[12px] text-ink-faint">{o.distanceM}m</p>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
         )}
       </div>
 

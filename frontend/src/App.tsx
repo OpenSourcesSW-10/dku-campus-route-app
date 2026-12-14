@@ -10,12 +10,17 @@ import IndoorMapPage from './pages/IndoorMapPage'
 import Tmi from './pages/Tmi'
 import Report from './pages/Report'
 
+// Render 시연용 빌드에서만 공개 길찾기 화면으로 바로 이동한다.
+const startPage = import.meta.env.MODE === 'demo'
+  ? <Navigate to="/route?start=ICT305&destination=LIB201" replace />
+  : <Splash />
+
 export default function App() {
   return (
     <BrowserRouter>
       <div className="app-shell">
         <Routes>
-          <Route path="/" element={<Splash />} />
+          <Route path="/" element={startPage} />
           <Route path="/landing" element={<Landing />} />
           <Route path="/signup" element={<SignUp />} />
           <Route path="/login" element={<Login />} />

@@ -15,7 +15,7 @@ let loadPromise: Promise<void> | null = null
 function loadSdk(): Promise<void> {
   if (loadPromise) return loadPromise
   loadPromise = new Promise<void>((resolve, reject) => {
-    if (window.kakao && window.kakao.maps) {
+    if (window.kakao?.maps?.Map) {
       resolve()
       return
     }
@@ -26,15 +26,27 @@ function loadSdk(): Promise<void> {
     const script = document.createElement('script')
     script.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${KEY}&autoload=false&libraries=services`
     script.async = true
-    script.onload = () => window.kakao.maps.load(() => resolve())
-    script.onerror = () => reject(new Error('카카오맵 SDK 로드 실패'))
+    const fail = () => {
+      window.clearTimeout(timeout)
+      reject(new Error('카카오맵 SDK 로드 실패'))
+    }
+    const timeout = window.setTimeout(fail, 8000)
+    script.onload = () => {
+      if (!window.kakao?.maps?.load) return fail()
+      window.kakao.maps.load(() => {
+        window.clearTimeout(timeout)
+        if (window.kakao.maps.Map) resolve()
+        else fail()
+      })
+    }
+    script.onerror = fail
     document.head.appendChild(script)
   })
   return loadPromise
 }
 
 export function useKakao() {
-  const [ready, setReady] = useState(!!(window.kakao && window.kakao.maps))
+  const [ready, setReady] = useState(!!window.kakao?.maps?.Map)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
